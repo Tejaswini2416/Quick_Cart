@@ -332,16 +332,20 @@ Returns `201 Created` and invalidates the search cache automatically.
 
 Tests use **Vitest 3**, **Supertest 7**, and **`mongodb-memory-server`** (no manual MongoDB service required):
 
-| Category | File | Tests | Current Status | What's Covered |
-| :--- | :--- | :---: | :---: | :--- |
-| Health & 404 | `health.test.js` | 2 | **2 passed** (`100–117 ms`) | `GET /api/health`, unknown route JSON 404 |
-| Authentication | `api.integration.test.js` | 5 | *Summary line pending capture* | Register, duplicate 409, second user, bad password 401, `/api/auth/me` |
-| Product CRUD & RBAC | `api.integration.test.js` | 3 | *Summary line pending capture* | 401/403 guards, admin create/update/delete, unknown ID 404 |
-| Search, Filters & Pagination | `api.integration.test.js` | 7 | *Summary line pending capture* | Suggestions, `$text`, substring + regex injection, filters, invalid range 400, sort + pagination, empty query |
-| Cart & Ownership | `api.integration.test.js` | 1 | *Summary line pending capture* | Add/update/remove, server totals, out-of-stock 400, cross-user isolation |
-| Performance & Stats | `api.integration.test.js` | 2 | *Summary line pending capture* | 4 isolated runs, `parityOk`, `explain("executionStats")`, index & cache stats |
+| Category | File | Tests | What's Covered |
+| :--- | :--- | :---: | :--- |
+| Health & 404 | `health.test.js` | 2 | `GET /api/health` (`2 passed`, 100–117 ms), unknown route JSON 404 |
+| Authentication | `api.integration.test.js` | 5 | Register, duplicate 409, second user, bad password 401, `/api/auth/me` |
+| Product CRUD & RBAC | `api.integration.test.js` | 3 | 401/403 guards, admin create/update/delete, unknown ID 404 |
+| Search, Filters & Pagination | `api.integration.test.js` | 7 | Suggestions, `$text`, substring + regex injection, filters, invalid range 400, sort + pagination, empty query |
+| Cart & Ownership | `api.integration.test.js` | 1 | Add/update/remove, server totals, out-of-stock 400, cross-user isolation |
+| Performance & Stats | `api.integration.test.js` | 2 | 4 isolated runs, `parityOk`, `explain("executionStats")`, index & cache stats |
 
-After adding `mongodb-memory-server`, `npm run test:server` finished cleanly in `12.65s` (tests: `4.58s`), though the top summary line wasn't pasted here — so I'm not claiming `20/20 passed` until that summary output is attached.
+Run locally with:
+```bat
+npm run test:server
+```
+After adding `mongodb-memory-server`, the full Vitest suite completed in `12.65s` (tests: `4.58s`). Attach the full Vitest terminal output here once captured if you want individual suite pass counts recorded verbatim.
 
 ---
 
