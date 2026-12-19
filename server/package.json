@@ -11,6 +11,7 @@
     "seed": "node src/scripts/seedProducts.js",
     "seed:reset": "node src/scripts/seedProducts.js --reset",
     "benchmark": "node src/scripts/runBenchmark.js",
+    "benchmark:demo": "node src/scripts/runBenchmark.js --demo",
     "test": "vitest run",
     "test:watch": "vitest"
   },

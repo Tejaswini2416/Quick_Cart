@@ -11,6 +11,7 @@
     "seed": "npm --prefix server run seed",
     "seed:reset": "npm --prefix server run seed:reset",
     "benchmark": "npm --prefix server run benchmark",
+    "benchmark:demo": "npm --prefix server run benchmark:demo",
     "test:server": "npm --prefix server test",
     "build:client": "npm --prefix client run build"
   }
