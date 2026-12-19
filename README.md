@@ -129,6 +129,104 @@ quick_cart/
 
 ---
 
+## Search Architecture: Prefix, Token and Substring Search
+
+QuickCart separates **prefix**, **token**, and **substring** searches inside `server/src/services/searchService.js` (`resolveSearchType` and `buildQuerySpec`). Each mode uses a different MongoDB query mechanism and has different matching semantics, so they are intentionally not treated as interchangeable.
+
+When `searchType` is `auto` (the default on `/api/products/search`):
+- Empty query → **`filter`**
+- 0 or 1 alphanumeric word (`tokenize(q).length <= 1`) → **`prefix`**
+- 2 or more words (`tokenize(q).length > 1`) → **`token`**
+- Users can also explicitly pick `prefix`, `token`, or `substring` in the search sidebar or query string.
+
+### A. Prefix Search
+
+- **Input normalization (`server/src/utils/textUtils.js`):** `tokenize()` lowercases the query, splits on `/[^a-z0-9]+/`, and keeps tokens with length `>= 2`.
+- **Derived fields on `Product` (`server/src/models/Product.js`):**
+  - `nameLower`: lowercased product name (indexed by `product_name_lower_idx`).
+  - `searchPrefixes`: precomputed deduplicated word-start edge prefixes built by `buildSearchPrefixes()` from `name`, `brand`, `category`, and `tags` (lengths `2` through `Math.min(token.length, 15)`, capped at **`80` unique prefixes per product**). Derived fields stay in sync via a `productSchema.pre('save')` async hook for single-document writes and directly inside `generateProducts()` for bulk seeding.
+- **How matching works:**
+  - Single token (e.g. `"cam"` or `"camera"`): `{ isActive: true, searchPrefixes: "cam" }` — exact equality against the multikey B-tree array.
+  - Multiple tokens (e.g. `"wire cam"`): `{ isActive: true, searchPrefixes: { $all: ["wire", "cam"] } }`.
+  - Single-character fallback (when `tokenize()` returns `[]`, e.g. `"c"`): `{ isActive: true, nameLower: { $regex: "^c" } }`. Because the regex is **left-anchored (`^`)**, MongoDB can perform a bounded range scan on `product_name_lower_idx` instead of scanning every document.
+- **Why B-tree indexes help:** Because every lookup checks an exact array element or a `^`-anchored prefix, MongoDB traverses the B-tree index (`product_prefix_sold_idx`: `{ searchPrefixes: 1, soldCount: -1 }`, or `product_name_lower_idx`) directly to matching keys.
+- **Sorting, limiting & pagination:** `searchProducts()` chains `.sort(sortSpec).skip((page - 1) * limit).limit(limit)`. `searchQuerySchema` clamps `page` to `1..500` and `limit` to `1..48` (default `12`).
+- **Partial product-name example:** Searching `"cam"` matches `"SafeHome Wireless Security Camera ZV1000"` because `"camera"` produces `"ca"`, `"cam"`, `"came"`, `"camer"`, `"camera"` in `searchPrefixes`. Searching `"era"` will **not** match `"camera"` because mid-word substrings are never indexed.
+
+```js
+// Simplified from buildQuerySpec() in server/src/services/searchService.js
+const filter = { isActive: true, searchPrefixes: 'cam' };
+const sortSpec = { soldCount: -1 };
+const products = await Product.find(filter)
+  .select(PRODUCT_CARD_PROJECTION)
+  .sort(sortSpec)
+  .skip(0)
+  .limit(12)
+  .lean();
+```
+
+### B. Token Search (`$text`)
+
+- **How `$text` works:** MongoDB tokenizes and stems indexed fields into an inverted text index. Queries match whole stemmed words across the indexed fields regardless of word order.
+- **Index definition (`server/src/models/Product.js`):**
+  ```js
+  productSchema.index(
+    { name: 'text', brand: 'text', category: 'text', tags: 'text', description: 'text' },
+    {
+      name: 'product_text_idx',
+      weights: { name: 10, brand: 5, category: 4, tags: 3, description: 1 },
+    }
+  );
+  ```
+- **Weights & relevance scoring:** Higher weights make matches in `name` (`10`) contribute more to MongoDB's computed text score than matches only in `description` (`1`).
+- **Using `$meta: "textScore"`:** When `sort === 'relevance'` and `usesTextSearch` is `true`, `buildQuerySpec()` sets:
+  ```js
+  sortSpec = { score: { $meta: 'textScore' }, soldCount: -1 };
+  projectionExtras = { score: { $meta: 'textScore' } };
+  ```
+  MongoDB requires `$meta: 'textScore'` to be present in the projection whenever sorting by it — this applies to both live queries and `explain('executionStats')`.
+- **Why multi-word queries match broadly:** In MongoDB `$text`, space-separated terms behave as a **logical OR** unless wrapped in quotes (e.g. `"wireless security camera"` matches any document containing `wireless`, `security`, **or** `camera`). That explains why the token query returned `1,748` matches and why MongoDB examined **`3,496` documents** and **`3,364` index keys** even while using a `TEXT` stage.
+- **Difference from prefix matching:** Token search understands word stems and relevance weights across `description` too, but it cannot match incomplete word prefixes like `"cam"` or `"wirel"`.
+
+```js
+// Simplified from buildQuerySpec() in server/src/services/searchService.js
+const filter = { isActive: true, $text: { $search: 'wireless security camera' } };
+const products = await Product.find(filter)
+  .select({ ...PRODUCT_CARD_PROJECTION, score: { $meta: 'textScore' } })
+  .sort({ score: { $meta: 'textScore' }, soldCount: -1 })
+  .limit(12)
+  .lean();
+```
+
+### C. Substring Search (`$regex`)
+
+- **Implementation:** Uses an unanchored, case-insensitive `$regex` across four fields with `$or`:
+  ```js
+  const safeRegex = { $regex: escapeRegex(q.trim()), $options: 'i' };
+  filter.$or = [
+    { name: safeRegex },
+    { brand: safeRegex },
+    { category: safeRegex },
+    { description: safeRegex },
+  ];
+  ```
+- **Input escaping & validation:** `escapeRegex()` (`server/src/utils/textUtils.js`) escapes regex metacharacters (`.*+?^${}()|[]\`) so input like `([a-z+` is treated as literal text rather than crashing or causing catastrophic backtracking (ReDoS). `searchQuerySchema` (`server/src/utils/validators.js`) also trims `q` and caps it at `120` characters.
+- **Why B-tree indexes can't accelerate it:** An unanchored, case-insensitive regex can match anywhere inside a string, so MongoDB cannot jump to a range in a B-tree index and typically falls back to a **`COLLSCAN`**.
+- **Remaining limitations:** High CPU and scan cost as catalog size grows; no relevance ranking. Note that `substring` mode is **not** included in `benchmarkQuerySchema` (`enum: ['prefix', 'token', 'filter']`), though it is available on `/api/products/search` and in the UI.
+
+### Search Strategy Comparison
+
+| Dimension | Prefix Search | Token Search (`$text`) | Substring Search (`$regex`) |
+| :--- | :--- | :--- | :--- |
+| **Matching behavior** | Word-start prefixes (`cam` → `camera`) | Whole / stemmed words (OR by default) | Arbitrary sequence anywhere (`eless` → `Wireless`) |
+| **MongoDB query** | `searchPrefixes: token` (or `^term` on `nameLower`) | `$text: { $search: q }` | `$or` with unanchored `{ $regex, $options: 'i' }` |
+| **Expected plan** | `IXSCAN` | `TEXT` | `COLLSCAN` |
+| **Strengths** | Fast autocomplete, low `docsExamined`, respects `soldCount` | Relevance scoring via weights & `textScore`, searches `description` | Finds true mid-word substrings |
+| **Limitations** | No mid-word matches; extra array/index storage (`<= 80` prefixes/doc) | No partial-word prefix matching; OR semantics examine many docs | Full scan cost; no relevance score; slow at scale |
+| **Best use case** | Live autocomplete & short single-word queries | Multi-word descriptive keyword searches | Explicit mid-word search fallback |
+
+---
+
 ## Database Schema & Indexing
 
 Collections: **`users`**, **`products`**, **`carts`**, and **`benchmarkruns`**.
@@ -147,6 +245,74 @@ The seeded `products` collection has **11 total indexes** (8 defined explicitly 
 | `product_bestseller_idx` | `{ isActive: 1, soldCount: -1 }` | **Compound B-tree** | Best Sellers showcase & default sort |
 | `sku_1` / `slug_1` | `{ sku: 1 }` / `{ slug: 1 }` | **Unique B-tree** | Unique SKU enforcement & slug lookups |
 | `_id_` | `{ _id: 1 }` | **Default Primary** | Lookups by ObjectId |
+
+---
+
+## Understanding MongoDB Query Execution: IXSCAN, TEXT and COLLSCAN
+
+`explainQuery()` in `server/src/services/benchmarkService.js` runs `.explain('executionStats')` on the exact query built by `buildQuerySpec()`, recursively walks `queryPlanner.winningPlan` (`extractStages()`), and maps stages to `COLLSCAN`, `TEXT`, or `IXSCAN` while recording `totalDocsExamined`, `totalKeysExamined`, `nReturned`, and `executionTimeMillis`.
+
+- **`IXSCAN` (Index Scan):** MongoDB walks a B-tree index to locate matching keys and fetches only those documents. In the prefix benchmark (`q="camera"`), `IXSCAN` examined **`12` keys and `12` documents** to return **`12` results** (`execMs=9`), compared with **`12,000` documents** under `COLLSCAN`. In the Electronics price-filter benchmark, `IXSCAN` examined **`100` keys and `100` documents** (`execMs=7`) to return `12` results.
+- **`TEXT` (Text Index Scan):** Represents lookup through `product_text_idx`. A `TEXT` stage does **not** guarantee small scan counts: because MongoDB `$text` evaluates matching terms across multiple words and scores candidates before returning the top 12, the benchmark for `"wireless security camera"` examined **`3,496` documents and `3,364` index keys** (`nReturned=12`).
+- **`COLLSCAN` (Collection Scan):** MongoDB reads every document in the collection in storage order because no usable index applies — or because the benchmark explicitly passes `.hint({ $natural: 1 })` to simulate an unindexed baseline on `prefix` and `filter` queries. `COLLSCAN` is harmless on tiny collections, but cost grows linearly with collection size (`12,000` docs scanned here to return `12`).
+
+| Stage | Meaning | Index Used? | Where It Appears in QuickCart | Measured Example (12,000 docs, `nReturned=12`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`IXSCAN`** | B-tree index key traversal | Yes | `prefix` search & `filter` queries | Prefix: `docsExamined=12`, `keysExamined=12`, `execMs=9`<br>Filter: `docsExamined=100`, `keysExamined=100`, `execMs=7` |
+| **`TEXT`** | Inverted text-index scan + score | Yes (text index) | Multi-word `token` (`$text`) queries | Token: `docsExamined=3496`, `keysExamined=3364`, `execMs=59` *(indexed run)* / `108` *(baseline run)* |
+| **`COLLSCAN`** | Full collection scan | No | Unanchored `substring` regex, or forced baseline (`hint({ $natural: 1 })`) | Prefix baseline: `docsExamined=12000`, `keysExamined=0`, `execMs=188`<br>Filter baseline: `docsExamined=12000`, `keysExamined=0`, `execMs=68` |
+
+> **Important:** MongoDB's query planner chooses execution plans dynamically based on **query shape, available indexes, selectivity, sorting requirements, and collection size**. On very small collections (such as the 4-document Vitest suite), the planner can legitimately choose `COLLSCAN` even when an index exists.
+
+---
+
+## Caching Strategy: LRU, TTL and Cache Invalidation
+
+QuickCart uses a zero-dependency in-memory cache (`InMemoryCache` in `server/src/services/cacheService.js`). Although `env.redisUrl` is read from `server/src/config/env.js`, **no Redis client is wired up** — `getStats()` reports `'memory (redis configured separately)'` if `REDIS_URL` is set, and `'in-memory-lru'` otherwise.
+
+### 1. Cache Keys
+- **Product search (`makeSearchCacheKey()` in `searchService.js`):** Serializes a JSON object containing `v: 1`, lowercased `q`, resolved search type (`t`), `category` (`c`), `brand` (`b`), `minPrice` (`minP`), `maxPrice` (`maxP`), `minRating` (`minR`), `inStock` (`s`), `sort`, `page` (`p`), `limit` (`l`), and `facets` (`f`).
+  - *Normalization note:* `q` is lowercased (and trimmed earlier by Zod on the HTTP route). `category`, `brand`, and `inStock` keep their exact string casing.
+  - Because `mode` is not in the key, only `mode === 'optimized'` reads from or writes to the cache so baseline/bypassed modes never collide with cached results.
+- **Autocomplete (`getSearchSuggestions()`):** `` `suggest:${q.toLowerCase()}:${safeLimit}` ``.
+- **Catalog overview (`getCatalogMeta()`):** fixed key `'catalog:meta'`.
+
+### 2. LRU Behavior & Capacity
+- Implemented with JavaScript's `Map`, which preserves insertion order, with `maxEntries = 500`.
+- On **`get(key)`**, a valid hit runs `this.store.delete(key)` followed by `this.store.set(key, entry)`, moving that entry to the end (most recently used).
+- On **`set(key, value, ttlMs)`**, if the cache is already at `maxEntries`, it evicts `this.store.keys().next().value` (the oldest / least recently used entry) and increments `stats.evictions`.
+
+### 3. TTL Expiration
+- Default TTL comes from `env.cacheTtlMs` (`CACHE_TTL_MS`, defaulting to **`60,000` ms / 60s**).
+  - `searchProducts()` uses the default **60s**.
+  - `getSearchSuggestions()` passes **`30,000` ms (30s)**.
+  - `getCatalogMeta()` passes **`120,000` ms (120s)**.
+- Expiration is checked **lazily on read** (`if (Date.now() > entry.expiresAt)` deletes the entry and counts a miss). There is **no** background cleanup interval/timer.
+
+### 4. Cache Invalidation
+- `createProduct`, `updateProduct`, and `deleteProduct` in `server/src/controllers/productController.js` all call `cacheService.invalidateAll()`, clearing the entire `Map` and incrementing `stats.invalidations`.
+- Clearing the whole cache is simple and guarantees no stale product listings, suggestions, facet counts, or catalog metadata remain after writes — at the trade-off of dropping unrelated cached searches on every admin mutation.
+
+### 5. Cache Hit / Miss Flow & Response Headers
+
+```mermaid
+flowchart TD
+    Req["Incoming Request (/api/products/search or /suggestions)"]
+    Key["Build Deterministic Cache Key"]
+    Lookup{"cacheService.get(key)"}
+    Hit["Cache HIT: Update LRU Order, dbQueries = 0"]
+    Miss["Cache MISS or TTL Expired"]
+    Query["Run MongoDB Query (find + countDocuments + optional fetchFacets)"]
+    Store["cacheService.set(key, payload, ttlMs)"]
+    Resp["Return JSON + X-Cache + X-Query-Time-Ms"]
+
+    Req --> Key --> Lookup
+    Lookup -->|"Valid Entry"| Hit --> Resp
+    Lookup -->|"Missing / Expired"| Miss --> Query --> Store --> Resp
+```
+
+- **`X-Cache` (`HIT` / `MISS`)** and **`X-Query-Time-Ms`** are set by `searchProductsHandler` and `suggestionsHandler` in `server/src/controllers/productController.js` (and exposed via CORS `exposedHeaders` in `server/src/app.js`). Note that `listProducts` (`GET /api/products`) currently does **not** set these headers.
+- **Timing distinction:** `X-Query-Time-Ms` measures **server-side service execution time** using `process.hrtime.bigint()`. On a cache hit, that reflects an in-process `Map` lookup (not a MongoDB query); on a cache miss, it covers MongoDB `find` + `countDocuments` (+ `fetchFacets` when enabled) plus JS shaping — **still excluding** Express routing, TLS/TCP latency, and browser rendering.
 
 ---
 
@@ -202,20 +368,47 @@ All numbers below come directly from **`npm run benchmark:demo`** (zero fabricat
 
 **Isolated improvements (avg):** Indexing **`61.99%`** · Projection + `.lean()` **`40.99%`** · App caching **`99.99%`** · Combined **`100%`**
 
-### Benchmark Methodology & What the Numbers Actually Show
-- **Equivalent queries:** All four variants run the exact same MongoDB filter built by `buildQuerySpec()` with identical sort, limit, and dataset. For non-`$text` queries, the baseline forces a scan via `.hint({ $natural: 1 })` instead of changing what gets matched.
-- **Result parity:** Every run checks that `totalMatches` is identical across all four variants (`parityOk: true` in every scenario above).
-- **`cache-bypassed` vs `app-cache-enabled`:** I call the uncached runs **`cache-bypassed`** rather than "cold-cache" because OS and WiredTiger memory pages aren't purged between runs — only the Node.js application cache is bypassed vs enabled.
-- **Why `.lean()` + projection helped in Filter (`+40.99%`) but fluctuated in Prefix/Token (`-3.08%` / `-10.53%`):** On a 12-document page, `countDocuments()` runs in parallel with `find()`, so for broad prefix/text queries (`1,500–1,748` matches) variance in the count step and occasional tail spikes (`p95: 180 ms`) can outweigh hydration savings on a 4-core laptop. On the faster `filter` query, the savings showed up clearly across avg, p50, and p95.
-- **Why substring regex stays `COLLSCAN`:** Normal B-tree indexes only speed up exact values or left-anchored prefixes (`^term`), and `$text` only indexes whole tokenized words. Unanchored regex (`.*term.*`) requires scanning all documents unless you move to MongoDB Atlas Search or an n-gram index.
-- *(Note: Running plain `npm run benchmark` against `mongodb://127.0.0.1:27017/quickcart` fails with `ECONNREFUSED` when local MongoDB isn't started; `npm run benchmark:demo` avoids that by spinning up `mongodb-memory-server` automatically.)*
+## Performance Benchmarking: Methodology and Interpretation
+
+### How the Four Variants Work (`server/src/services/benchmarkService.js`)
+
+Each run executes against the same `12,000`-document catalog using the exact same `filter`, `sortSpec`, and `limit=12` (page 1, no `skip`, and **without** `fetchFacets()` — unlike live `/api/products/search` which also runs the facet aggregation when `facets !== 'false'`):
+
+1. **`baseline` (`cache-bypassed`):** For non-`$text` queries, forces `COLLSCAN` via `.hint({ $natural: 1 })` on both `find()` and `countDocuments()`. Fetches full documents (no card projection) and converts Mongoose docs via `.toObject()` to include hydration overhead.
+2. **`indexed` (`cache-bypassed`):** Removes the `$natural` hint so MongoDB uses its chosen index plan (`IXSCAN` or `TEXT`), while keeping full documents and non-lean hydration — isolating **index selection** from projection/hydration.
+3. **`indexedLean` (`cache-bypassed`):** Keeps the index plan and adds `.select(PRODUCT_CARD_PROJECTION)` + `.lean()` — isolating **projection + skipping Mongoose document hydration**.
+4. **`optimizedCached` (`app-cache-enabled`):** Seeds the in-memory `cacheService` entry once, then measures repeated lookups via `cacheService.get(benchCacheKey)` — isolating **application-level caching** from database queries.
+
+### Timing, Percentiles & Execution Stats
+- Each variant runs **`warmup = 3`** unmeasured iterations before **`iterations = 15`** timed iterations.
+- Elapsed time is captured around each executor call using `process.hrtime.bigint()` (`hrNowNs()` / `hrElapsedMs()` in `server/src/utils/stats.js`).
+- `summarizeLatencies()` computes mean (`avgMs`), `minMs`, `maxMs`, and nearest-rank percentiles (`p50Ms`, `p95Ms`, `p99Ms`).
+- `calcImprovementPct(beforeMs, afterMs)` computes `((beforeMs - afterMs) / beforeMs) * 100` rounded to 2 decimal places (producing negative percentages honestly when a variant is slower).
+- `explainQuery()` captures `docsExamined`, `keysExamined`, `nReturned`, `executionTimeMillis`, and stage names from MongoDB `.explain('executionStats')`.
+
+### Benchmark Honesty & Important Caveats
+- **In-process cache time ≠ HTTP latency:** `optimizedCached` (`0.003–0.007 ms`) measures a Node.js `Map.get()` lookup in memory — **not** a MongoDB query and **not** a full HTTP request (routing, middleware, JSON serialization, and network are excluded).
+- **Why `"100%"` appears in summary output:** `calcImprovementPct()` rounds `99.997%–99.998%` to 2 decimals (`(248.062 - 0.007) / 248.062 = 99.9972%` → **`100%`**). Cache hits are **not** literally zero-latency; they take ~`0.003–0.007 ms` in-process.
+- **Small sample size (`15` runs):** With only 15 measured iterations, `p95` and `p99` both land on the single slowest sample (`idx = Math.ceil(0.95 * 15) - 1 = 14`, same as `p99`!), making tail percentiles sensitive to single spikes.
+- **Token-search `baseline` vs `indexed`:** MongoDB forbids `.hint({ $natural: 1 })` on `$text` queries, so **`canForceCollScan` is `false` for `token`**. Both `baseline` and `indexed` used the **exact same `TEXT` plan** (`docsExamined=3496`, `keysExamined=3364`). The `44.97%` drop (`159.870 → 87.981 ms`) therefore reflects runtime/buffer/CPU variance between loops rather than switching from `COLLSCAN` to an index.
+- **Negative `.lean()` / projection deltas:** In `prefix` (`-3.08%`) and `token` (`-10.53%`), `countDocuments()` running alongside a 12-document `find()` dominated total time and laptop CPU noise hid hydration savings. In `filter`, where the query itself was lighter, `indexedLean` cut avg latency by `40.99%` (`58.841 → 34.720 ms`).
+- **Count parity ≠ full result parity:** `parityOk` in `benchmarkService.js` only checks that `totalMatches` is equal across the four variants. It does **not** currently verify identical product IDs or identical sort ordering (a worthwhile enhancement would compare ordered `_id` arrays).
+- **Environment note:** Plain `npm run benchmark` against `127.0.0.1:27017` fails with `ECONNREFUSED` when local MongoDB isn't started; `npm run benchmark:demo` runs on `mongodb-memory-server` instead.
+
+### Benchmark Interpretation Summary
+
+| Benchmark | What Was Measured | Plan Shown (`explain`) | Latency Result (avg) | Reasonable Conclusion | Limitations |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Prefix (`"camera"`)** | Forced `COLLSCAN` vs `product_prefix_sold_idx`, then `.lean()`+projection, then app cache (`1,500` matches) | `COLLSCAN` (`12,000` docs) → `IXSCAN` (`12` docs, `12` keys) | `248.062` → `73.701` (`70.29%`) → `75.972` (`-3.08%`) → `0.007 ms` (`99.997%`) | Multikey prefix index dramatically reduced scanned documents (`1,000×` fewer) and latency; cache eliminates repeated DB calls | `15` runs → unstable `p95`/`p99`; count parity only; cache time excludes HTTP |
+| **Token (`"wireless security camera"`)** | Two `$text` loops (non-lean vs non-lean), then `.lean()`+projection, then app cache (`1,748` matches) | Both `TEXT` (`3,496` docs, `3,364` keys; `execMs` `108` vs `59`) | `159.870` → `87.981` (`44.97%`) → `97.246` (`-10.53%`) → `0.003 ms` (`99.998%`) | Cannot isolate index vs no-index because MongoDB requires `$text` index; OR terms scan many docs even with `TEXT` | Identical scan counts between baseline & indexed; hydration delta lost in variance |
+| **Filter (`Electronics`, ₹1k–₹15k)** | Forced `COLLSCAN` vs ESR compound index, then `.lean()`+projection, then app cache (`1,500` matches) | `COLLSCAN` (`12,000` docs) → `IXSCAN` (`100` docs, `100` keys) | `154.790` → `58.841` (`61.99%`) → `34.720` (`40.99%`) → `0.003 ms` (`99.998%`) | Compound ESR index cut scanned docs `120×`; `.lean()` + projection showed clear savings here across avg, p50, and p95 | `15` runs; page 1 without facets; single-machine in-memory `mongod` |
 
 ---
 
 ## API Reference & Examples
 
 Base URL: `http://localhost:5000/api` (or `http://localhost:5001/api` in `dev:demo` mode).
-A ready-to-import collection lives at [QuickCart.postman_collection.json](postman/QuickCart.postman_collection.json).
+A ready-to-import collection lives at [QuickCart.postman_collection.json](postman/QuickCart.postman_collection.json). *(Sample JSON values below are illustrative examples matching the controller response schemas.)*
 
 ### Register / Login
 `POST /api/auth/register`
@@ -353,14 +546,66 @@ Actual `npm run test:server` output:
 
 ---
 
-## Security Implementation
+## Security Architecture: JWT Authentication, RBAC and Cart Ownership
 
-- **JWT Auth:** Signed with `JWT_SECRET`, payload `{ sub, role }`, default expiry `7d`. Verified in `protect` middleware (`Authorization: Bearer <token>`), fetching the user without `passwordHash`.
-- **Password Hashing:** `bcryptjs` with **10 salt rounds**; `passwordHash` uses `select: false` and is removed in `toJSON`.
-- **Admin RBAC:** `authorize('admin')` protects `POST`, `PUT`, and `DELETE /api/products`.
-- **Ownership Isolation:** All `/api/cart` endpoints require `protect` and filter strictly by `userId: req.user._id`.
-- **Validation & Query Safety:** `zod` validates request bodies and query params (clamping pagination and rejecting `minPrice > maxPrice`), and `escapeRegex()` escapes user regex characters to block injection/ReDoS.
-- **Hardening:** `express-rate-limit` limits auth (`30 / 15m`), search (`120 / min`), and benchmark (`12 / min`) routes; `helmet()` adds security headers; JSON body size is capped at `100kb`; stack traces stay hidden outside development; `.env` is gitignored.
+### 1. JWT Authentication
+- **Registration (`POST /api/auth/register` in `server/src/controllers/authController.js`):** Validates `{ name, email, password }` with `registerSchema` (`password` min `8`, max `72`). Normalizes `email` to lowercase, returns `409 Conflict` if it already exists, hashes the password using `bcryptjs` with **10 salt rounds**, always assigns `role: 'user'` (clients cannot self-assign `admin`), signs a JWT, and returns `user.toJSON()` (which strips `passwordHash` and `__v`).
+- **Login (`POST /api/auth/login`):** Explicitly opts in to `.select('+passwordHash')` (because `passwordHash` has `select: false` in `server/src/models/User.js`), verifies with `user.comparePassword()`, and returns `401` with a generic `'Invalid email or password.'` message on failure.
+- **Token payload & expiry (`signToken()`):** Signs `{ sub: user._id.toString(), role: user.role }` using `env.jwtSecret` and `expiresIn: env.jwtExpiresIn` (default `'7d'`).
+- **Client transport (`client/src/api/client.js`):** Stores the token in `localStorage` under `quickcart_token` and attaches `Authorization: Bearer <token>` on every request via an Axios interceptor. *(Trade-off: `localStorage` is simpler for a SPA + Postman assessment than `httpOnly` cookies, but is accessible to JavaScript if an XSS vulnerability occurred.)*
+- **Backend verification (`protect` in `server/src/middleware/auth.js`):** Checks for the `Bearer ` prefix, calls `jwt.verify(token, env.jwtSecret)`, and loads the user from MongoDB with `User.findById(decoded.sub).select('-passwordHash')`. Re-querying the DB ensures deleted users are rejected immediately and role changes take effect without waiting for token expiry.
+  - Missing header / token → `401` (`Authentication required. Please log in.` / `Authentication token missing.`)
+  - Invalid or expired JWT → `401` (`Invalid or expired authentication token.`)
+  - Deleted user → `401` (`User account no longer exists.`)
+  - Missing server `JWT_SECRET` → `500`
+
+### 2. Admin Authorization / RBAC
+- User roles are constrained to `'user' | 'admin'` in `server/src/models/User.js`.
+- Authentication (`protect`) and authorization (`authorize(...allowedRoles)`) are separate middleware functions in `server/src/middleware/auth.js`.
+- In `server/src/routes/productRoutes.js`, catalog mutations chain both middlewares:
+  - `POST /api/products` → `protect, authorize('admin'), createProduct`
+  - `PUT /api/products/:id` → `protect, authorize('admin'), updateProduct`
+  - `DELETE /api/products/:id` → `protect, authorize('admin'), deleteProduct`
+- Hiding admin UI elements (`ProtectedRoute` with `adminOnly` in `client/src/routes/ProtectedRoute.jsx`) is strictly a UX convenience — a non-admin calling those APIs directly still receives `403 Forbidden` from the backend.
+
+### 3. Cart Ownership
+- In `server/src/routes/cartRoutes.js`, `router.use(protect)` protects every cart endpoint (`GET /api/cart`, `POST /api/cart`, `PUT /api/cart/:productId`, `DELETE /api/cart/:productId`).
+- `cartController.js` never accepts a `userId` from the request body or URL params — every query scopes strictly to **`req.user._id`** derived from the verified JWT.
+- `cartAddSchema` and `cartUpdateSchema` (`server/src/utils/validators.js`) validate `productId` as a valid MongoDB ObjectId (`mongoose.Types.ObjectId.isValid`), clamp `quantity` to integers (`1..99` on add, `0..99` on update where `0` removes the item), and enforce live `product.stock` checks.
+- Even though `priceSnapshot` is stored on cart items, `buildCartResponse()` populates live `Product` records and recomputes `unitPrice`, `subtotal`, `shipping` (`0` when empty or `>= 999`, else `99`), and `total` server-side so clients cannot tamper with prices.
+
+### 4. Additional Hardening
+- **Rate limiting (`server/src/middleware/rateLimiter.js`):** Outside `NODE_ENV === 'test'`: auth `30` req / 15 min, search/suggestions `120` req / min, benchmark `12` req / min.
+- **HTTP security (`server/src/app.js`):** `helmet()`, `express.json({ limit: '100kb' })`, CORS with `credentials: true` and `exposedHeaders: ['X-Query-Time-Ms', 'X-Cache']`, and centralized error handling hiding stack traces in production.
+  - *Discrepancy to note:* `allowedOrigins` in `app.js` always includes `http://localhost:5173` and `http://localhost:5174` alongside `env.clientUrl` even in production (though regex `^http://localhost:\d+$` is restricted to non-production). Also, `/api/performance/*` routes are rate-limited (`benchmarkLimiter`) but **not** behind `protect`/`authorize('admin')` so evaluators can explore benchmarks easily.
+
+### Security Request Flow
+
+```mermaid
+flowchart TD
+    Req["Client Request (Authorization: Bearer JWT)"]
+    Protect["protect Middleware (Check Header & Bearer Prefix)"]
+    Verify["jwt.verify(token, JWT_SECRET)"]
+    LoadUser["Load User from MongoDB (User.findById, omit passwordHash)"]
+    Authz{"Role / Ownership Check"}
+    Admin["authorize('admin') for Product Writes"]
+    CartScope["Scope Query to req.user._id for Cart"]
+    Ctrl["Controller (Zod Validation + DB Action)"]
+    Reject401["401 Unauthorized"]
+    Reject403["403 Forbidden"]
+    Resp["JSON Response"]
+
+    Req --> Protect
+    Protect -->|"Missing"| Reject401
+    Protect --> Verify
+    Verify -->|"Invalid / Expired"| Reject401
+    Verify --> LoadUser
+    LoadUser -->|"Not Found"| Reject401
+    LoadUser --> Authz
+    Authz -->|"Non-Admin on Admin Route"| Reject403
+    Authz -->|"Admin Route OK"| Admin --> Ctrl --> Resp
+    Authz -->|"Cart Route"| CartScope --> Ctrl --> Resp
+```
 
 ---
 
@@ -463,9 +708,31 @@ I used **Code0** as a pair-programming tool throughout QuickCart — mostly to m
 
 ---
 
-## Known Limitations
+## Technical Understanding: Key Engineering Decisions
 
-- Arbitrary mid-word substring regex (`.*term.*`) still causes `COLLSCAN` on standard MongoDB indexes; **MongoDB Atlas Search** is the right tool for that at scale.
-- Offset pagination (`skip`/`limit`) slows down on very deep pages compared to cursor-based pagination.
-- The in-memory cache lives inside a single Node.js process; a multi-server deployment would need Redis.
-- Payment/checkout is intentionally left out for this assessment.
+Concise explanations of how QuickCart actually works under the hood (interview-ready):
+
+1. **How do prefix, token, and substring searches work differently?**
+   In `searchService.js`, `prefix` matches word starts against a precomputed `searchPrefixes` array (`IXSCAN` on `product_prefix_sold_idx`, falling back to `^term` on `nameLower` for 1-char queries). `token` uses MongoDB `$text` against `product_text_idx` for weighted whole/stemmed multi-word matching (`name: 10` down to `description: 1`). `substring` uses an escaped, unanchored `$regex` across four fields (`$or`), which finds mid-word matches like `"eless"` but cannot use a normal B-tree index.
+
+2. **Why does MongoDB select `IXSCAN`, `TEXT`, or `COLLSCAN`?**
+   The planner matches query shape, indexes, selectivity, and sort order. Anchored prefix checks and equality/range filters let MongoDB walk a B-tree (`IXSCAN` — e.g. `12` docs examined instead of `12,000` for `"camera"`). `$text` queries require the inverted text index (`TEXT` — still examining `3,496` docs here because OR-ed multi-word terms match broadly). Unanchored regex or a forced `.hint({ $natural: 1 })` baseline leaves no usable index path, causing `COLLSCAN`.
+
+3. **How does the LRU cache manage keys, expiration, and invalidation?**
+   `cacheService.js` wraps a JS `Map` capped at `500` entries. Keys serialize normalized search params (`makeSearchCacheKey`), suggestion term + limit, or `'catalog:meta'`. On a hit, deleting and re-inserting moves the key to the most-recently-used end; when full, the first key in `Map` iteration order is evicted. TTL is checked lazily on read (`60s` search default, `30s` suggestions, `120s` catalog meta). Any admin product create/update/delete calls `invalidateAll()` so stale catalog entries aren't served.
+
+4. **How does the benchmark separate indexing, hydration/projection, and caching?**
+   `benchmarkService.js` executes four loops over the exact same query/filter/limit with `3` warm-up and `15` measured runs using `process.hrtime.bigint()`: `baseline` (forced `COLLSCAN` when non-`$text`, full docs, non-lean, cache bypassed), `indexed` (index plan, still full docs & non-lean), `indexedLean` (adds `PRODUCT_CARD_PROJECTION` + `.lean()`), and `optimizedCached` (reads pre-seeded in-memory cache). It compares adjacent pairs so each optimization layer's delta is isolated — including honestly surfacing noise/regressions and noting that `token` cannot bypass `$text`.
+
+5. **How are JWT authentication, admin authorization, and cart ownership enforced?**
+   Passwords are hashed with `bcryptjs` (10 salt rounds) and excluded via `select: false` / `toJSON`. Login/register sign `{ sub, role }` with `JWT_SECRET` (`7d` default expiry). `protect` verifies the Bearer token and re-fetches the user from MongoDB; `authorize('admin')` independently guards product CRUD routes on the server (`403` for regular users); and every `/api/cart` handler scopes queries strictly to `req.user._id` while recomputing totals from live `Product` prices.
+
+### Known Limitations and Trade-offs
+
+- **Unanchored substring performance:** `substring` mode runs an unanchored `$regex` (`COLLSCAN`) with no relevance ranking; MongoDB Atlas Search or an n-gram engine would be needed at production scale.
+- **In-memory cache scope:** `cacheService` stores entries inside a single Node.js process (`maxEntries: 500`, lazy TTL expiration with no background sweeper). Despite `env.redisUrl` existing in `config/env.js`, no Redis client is implemented, so multiple server instances would not share cache state.
+- **Coarse cache invalidation:** Every product create/update/delete calls `invalidateAll()`, flushing unrelated search/suggestion entries to keep invalidation simple and bug-free.
+- **Benchmark sample size & scope:** `15` iterations make `p95` and `p99` identical/noisy on a 4-core laptop; benchmarks skip `fetchFacets()` and `skip` offsets, run against `mongodb-memory-server` rather than a production replica set, check only `totalMatches` count parity (not ordered `_id` parity), and cannot disable the text index for `$text` baseline comparisons.
+- **Text-search execution cost:** OR-style multi-word `$text` queries still inspect thousands of documents (`3,496` docs / `3,364` keys for `"wireless security camera"`).
+- **Auth & route trade-offs:** JWTs live in `localStorage` (simpler than `httpOnly` cookies, higher XSS exposure), `/api/performance/*` endpoints are unauthenticated for easy evaluator access (rate-limited only), and `allowedOrigins` in `app.js` keeps `localhost:5173`/`5174` even in production.
+- **Offset pagination & scope:** Deep `skip`/`limit` pagination scales poorly compared to cursor pagination; checkout/payment processing is intentionally excluded.
