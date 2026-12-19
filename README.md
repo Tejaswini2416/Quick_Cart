@@ -330,22 +330,26 @@ Returns `201 Created` and invalidates the search cache automatically.
 
 ## Testing Summary
 
-Tests use **Vitest 3**, **Supertest 7**, and **`mongodb-memory-server`** (no manual MongoDB service required):
+Tests use **Vitest 3 (`v3.2.7`)**, **Supertest 7**, and **`mongodb-memory-server`** (no manual MongoDB service required):
 
-| Category | File | Tests | What's Covered |
-| :--- | :--- | :---: | :--- |
-| Health & 404 | `health.test.js` | 2 | `GET /api/health` (`2 passed`, 100–117 ms), unknown route JSON 404 |
-| Authentication | `api.integration.test.js` | 5 | Register, duplicate 409, second user, bad password 401, `/api/auth/me` |
-| Product CRUD & RBAC | `api.integration.test.js` | 3 | 401/403 guards, admin create/update/delete, unknown ID 404 |
-| Search, Filters & Pagination | `api.integration.test.js` | 7 | Suggestions, `$text`, substring + regex injection, filters, invalid range 400, sort + pagination, empty query |
-| Cart & Ownership | `api.integration.test.js` | 1 | Add/update/remove, server totals, out-of-stock 400, cross-user isolation |
-| Performance & Stats | `api.integration.test.js` | 2 | 4 isolated runs, `parityOk`, `explain("executionStats")`, index & cache stats |
+| Category | File | Tests | Status | What's Covered |
+| :--- | :--- | :---: | :---: | :--- |
+| Health & 404 | `health.test.js` | 2 | **2 passed** (`193 ms`) | `GET /api/health`, unknown route JSON 404 |
+| Authentication | `api.integration.test.js` | 5 | **5 passed** | Register, duplicate 409, second user, bad password 401, `/api/auth/me` |
+| Product CRUD & RBAC | `api.integration.test.js` | 3 | **3 passed** | 401/403 guards, admin create/update/delete, unknown ID 404 |
+| Search, Filters & Pagination | `api.integration.test.js` | 7 | **7 passed** | Suggestions, `$text`, substring + regex injection, filters, invalid range 400, sort + pagination, empty query |
+| Cart & Ownership | `api.integration.test.js` | 1 | **1 passed** | Add/update/remove, server totals, out-of-stock 400, cross-user isolation |
+| Performance & Stats | `api.integration.test.js` | 2 | **2 passed** | 4 isolated runs, `parityOk`, `explain("executionStats")`, index & cache stats |
 
-Run locally with:
-```bat
-npm run test:server
+Actual `npm run test:server` output:
+```text
+ ✓ src/tests/api.integration.test.js (18 tests) 9049ms
+ ✓ src/tests/health.test.js (2 tests) 193ms
+
+ Test Files  2 passed (2)
+      Tests  20 passed (20)
+   Duration  35.72s (transform 2.10s, setup 0ms, collect 17.73s, tests 9.24s, environment 2ms, prepare 3.44s)
 ```
-After adding `mongodb-memory-server`, the full Vitest suite completed in `12.65s` (tests: `4.58s`). Attach the full Vitest terminal output here once captured if you want individual suite pass counts recorded verbatim.
 
 ---
 
@@ -431,13 +435,13 @@ npm run benchmark        :: Same benchmarks against configured MONGO_URI
 **Implemented & Verified**
 - [x] `server/` and `client/` install cleanly (`client/`: 0 vulnerabilities)
 - [x] Frontend production build passes (`vite v8.4.4`, `2,279` modules, `5.49s`)
-- [x] `health.test.js` passes (`2/2`)
+- [x] Automated backend test suite passes (**`Test Files: 2 passed (2)`**, **`Tests: 20 passed (20)`**)
 - [x] Home, Catalog (`0.26 ms` cache hit), Performance Console, User Dashboard, and Shopping Cart verified live in browser with screenshots committed in `docs/screenshots/`
+- [x] All 13 product images committed under `client/public/images/products/`
 - [x] Full CLI benchmark completed on `12,000` products / `11` indexes with real `explain("executionStats")` and hardware details recorded above
-- [x] Secrets protected via `.gitignore`
+- [x] Secrets protected via `.gitignore` and project pushed cleanly to GitHub (`main`)
 
-**Implemented, Pending Final Capture**
-- [ ] Full summary screenshot/line from `npm run test:server` showing exact pass count across all 20 tests
+**Pending Optional Polish**
 - [ ] Live autocomplete, product details, and `DB Call Metrics` tab screenshots
 - [ ] 1–2 minute demo video link
 
