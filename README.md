@@ -1,6 +1,6 @@
 # QuickCart
 
-QuickCart is a full-stack **MERN** e-commerce platform I built for my Software Developer Intern technical assessment. The main goal wasn't just to build another store — it was to tackle **slow product search** and measure honestly what actually makes search faster on a **12,000-product** MongoDB catalog.
+QuickCart is a full-stack **MERN** e-commerce platform I built for my Software Developer Intern technical assessment. The main goal wasn't just to build another store — it was to tackle **slow product search** and measure honestly what actually makes search faster on a **12,000-product** MongoDB catalog and used VS code as the IDE with the Code0 AI extension.
 
 - **GitHub:** [https://github.com/Tejaswini2416/Quick_Cart](https://github.com/Tejaswini2416/Quick_Cart)
 ---
@@ -441,12 +441,7 @@ npm run benchmark        :: Same benchmarks against configured MONGO_URI
 - [x] Full CLI benchmark completed on `12,000` products / `11` indexes with real `explain("executionStats")` and hardware details recorded above
 - [x] Secrets protected via `.gitignore` and project pushed cleanly to GitHub (`main`)
 
-**Pending Optional Polish**
-- [ ] Live autocomplete, product details, and `DB Call Metrics` tab screenshots
-- [ ] 1–2 minute demo video link
-
-**Planned / Out of Scope**
-- [ ] Cloud deployment (Vercel / Render / MongoDB Atlas)
+**Out of Scope**
 - [ ] Real checkout / payment processing
 - [ ] Shared Redis cache adapter for multi-instance deployments
 - [ ] MongoDB Atlas Search n-gram analyzer for indexed mid-word substring search
