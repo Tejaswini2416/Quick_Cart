@@ -1,0 +1,97 @@
+{
+  "info": {
+    "name": "QuickCart API",
+    "description": "REST API collection for QuickCart MERN high-performance product search platform.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:5000/api" },
+    { "key": "token", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "Health Check",
+      "request": { "method": "GET", "url": "{{baseUrl}}/health" }
+    },
+    {
+      "name": "Auth",
+      "item": [
+        {
+          "name": "Register",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Test User\",\n  \"email\": \"test@quickcart.dev\",\n  \"password\": \"Password123\"\n}"
+            },
+            "url": "{{baseUrl}}/auth/register"
+          }
+        },
+        {
+          "name": "Login",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"admin@quickcart.dev\",\n  \"password\": \"Admin@1234\"\n}"
+            },
+            "url": "{{baseUrl}}/auth/login"
+          }
+        },
+        {
+          "name": "Me",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/auth/me"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Products & Search",
+      "item": [
+        { "name": "Catalog Meta", "request": { "method": "GET", "url": "{{baseUrl}}/products/meta" } },
+        { "name": "List Products", "request": { "method": "GET", "url": "{{baseUrl}}/products?page=1&limit=12" } },
+        { "name": "Search (Prefix)", "request": { "method": "GET", "url": "{{baseUrl}}/products/search?q=cam&searchType=prefix&limit=12" } },
+        { "name": "Search (Token $text)", "request": { "method": "GET", "url": "{{baseUrl}}/products/search?q=wireless%20camera&searchType=token" } },
+        { "name": "Search (Substring COLLSCAN)", "request": { "method": "GET", "url": "{{baseUrl}}/products/search?q=eless&searchType=substring" } },
+        { "name": "Autocomplete Suggestions", "request": { "method": "GET", "url": "{{baseUrl}}/products/suggestions?q=cam&limit=6" } }
+      ]
+    },
+    {
+      "name": "Cart",
+      "item": [
+        {
+          "name": "Get Cart",
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{token}}" }],
+            "url": "{{baseUrl}}/cart"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Performance",
+      "item": [
+        {
+          "name": "Run Isolated Benchmark",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/performance/benchmark?q=camera&searchType=prefix&iterations=15&warmup=3"
+          }
+        },
+        {
+          "name": "Query Stats & Explain",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/performance/query-stats?q=camera&searchType=prefix"
+          }
+        }
+      ]
+    }
+  ]
+}

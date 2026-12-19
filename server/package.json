@@ -1,0 +1,34 @@
+{
+  "name": "quickcart-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "QuickCart Express 5 + MongoDB REST API",
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "dev:demo": "node src/scripts/devWithMemoryDb.js",
+    "start": "node src/server.js",
+    "seed": "node src/scripts/seedProducts.js",
+    "seed:reset": "node src/scripts/seedProducts.js --reset",
+    "benchmark": "node src/scripts/runBenchmark.js",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^5.1.0",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.12.0",
+    "quickcart": "file:..",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^10.1.4",
+    "supertest": "^7.1.0",
+    "vitest": "^3.0.9"
+  }
+}

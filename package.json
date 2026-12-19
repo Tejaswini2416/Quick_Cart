@@ -1,0 +1,17 @@
+{
+  "name": "quickcart",
+  "version": "0.1.0",
+  "private": true,
+  "description": "QuickCart - High-Performance MERN E-commerce Platform focused on measurable product search optimization",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "dev:server": "npm --prefix server run dev",
+    "dev:demo": "npm --prefix server run dev:demo",
+    "dev:client": "npm --prefix client run dev",
+    "seed": "npm --prefix server run seed",
+    "seed:reset": "npm --prefix server run seed:reset",
+    "benchmark": "npm --prefix server run benchmark",
+    "test:server": "npm --prefix server test",
+    "build:client": "npm --prefix client run build"
+  }
+}
